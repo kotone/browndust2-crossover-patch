@@ -1,6 +1,6 @@
 # Brown Dust II 2.41.12 CrossOver 补丁
 
-[下载 2.41.12 补丁包（ZIP）](https://github.com/Whozki/browndust2-crossover-patch/raw/refs/heads/main/dist/BrownDust2-2.41.12-CrossOver-Patch.zip)
+[下载 2.41.12 补丁包（ZIP）](https://github.com/Whozki/browndust2-crossover-patch/releases/download/v2.41.12/BrownDust2-2.41.12-CrossOver-Patch.zip) · [查看发布说明](https://github.com/Whozki/browndust2-crossover-patch/releases/tag/v2.41.12)
 
 此版本基于 [kotone 的 2.40.16 补丁](https://github.com/kotone/browndust2-crossover-patch)，仅适用于下方脚本校验通过的 2.41.12 客户端。新版重新定位了 `Assembly-CSharp.dll` 中的三个方法。其余三个 WebView 原文件的 SHA-256 与旧版相同，因此沿用原补丁。
 
