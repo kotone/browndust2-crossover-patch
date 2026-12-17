@@ -108,8 +108,7 @@ sub build_image {
 }
 
 sub install {
-    my ($data_dir, $pending) = @_;
-    my $backup = "$data_dir/.bd2-2.40.16-patch-originals";
+    my ($backup, $pending) = @_;
     my (@staged, @installed);
     my $ok = eval {
         for my $item (@$pending) {
@@ -162,8 +161,7 @@ sub install {
 }
 
 sub restore {
-    my ($data_dir, $pending) = @_;
-    my $backup = "$data_dir/.bd2-2.40.16-patch-originals";
+    my ($backup, $pending) = @_;
     my @staged;
     my $ok = eval {
         # Verify every saved original and stage its contents before changing
@@ -205,9 +203,11 @@ sub restore {
 
 my $ok = eval {
     my $manifest = decode_json(read_bytes("$RealBin/patches.json"));
+    die "补丁版本号无效。\n" unless $manifest->{version} =~ /\A[0-9]+\.[0-9]+\.[0-9]+\z/;
     my $action = $restore_mode ? "回退补丁" : "安装补丁";
     print "Brown Dust II $manifest->{version} CrossOver $action\n\n";
     $game_data //= choose_game();
+    my $backup = "$game_data/.bd2-$manifest->{version}-patch-originals";
     print "目标：", display_path($game_data), "\n\n";
     my (@pending, $mismatch);
     for my $record (@{$manifest->{modules}}) {
@@ -241,9 +241,9 @@ my $ok = eval {
         my $answer = response("确认游戏已退出并${action}？输入 Y 后按回车，其他输入取消：");
         if ($answer =~ /^y$/i) {
             if ($restore_mode) {
-                restore($game_data, \@pending);
+                restore($backup, \@pending);
             } else {
-                install($game_data, \@pending);
+                install($backup, \@pending);
                 print "接下来在 CrossOver 将该容器的图形选为 DXMT，再正常启动游戏。\n";
             }
         } else {
