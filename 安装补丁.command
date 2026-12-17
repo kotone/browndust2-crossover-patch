@@ -19,8 +19,10 @@ use Text::ParseWords qw(shellwords);
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 $| = 1;
+require "$RealBin/Managed.pl";
+my $startup_only;
 my ($game_data, $check_only, $restore_mode);
-GetOptions('game-data=s' => \$game_data, 'check' => \$check_only, 'restore' => \$restore_mode) or exit 1;
+GetOptions('startup-only' => \$startup_only, 'game-data=s' => \$game_data, 'check' => \$check_only, 'restore' => \$restore_mode) or exit 1;
 my $interactive = -t STDIN && !$check_only;
 
 sub display_path {
@@ -116,9 +118,10 @@ sub install {
             my ($record, $path) = @$item;
             my $old = read_bytes($path);
             die "原文件在检查后发生变化。\n" unless sha256_hex($old) eq $record->{original_sha256};
-            my $result = build_image($old, $record->{operations});
+            my $result = $record->{dynamic} ? managed($old) : build_image($old, $record->{operations});
             die "补丁生成结果的校验值不匹配。\n" unless sha256_hex($result) eq $record->{patched_sha256};
-            my $saving = "$backup/$record->{target}";
+            my $saving = $record->{saving} // "$backup/$record->{target}";
+            die "备份路径异常。\n" if -l $saving;
             make_path(dirname($saving));
             if (!-e $saving) {
                 copy($path, $saving) or die "无法备份原文件: $!\n";
@@ -158,7 +161,7 @@ sub install {
     unlink map { $_->[2] } @staged;
     die $problem unless $ok;
     print "安装完成，已校验 ", scalar(@installed), " 个文件。\n";
-    print "原文件已备份：", display_path($backup), "\n";
+    print "已备份 ",display_path($_->[3]),"\n" for @installed;
 }
 
 sub restore {
@@ -170,7 +173,8 @@ sub restore {
         # any installed file. Keep the saved originals for later use.
         for my $item (@$pending) {
             my ($record, $path) = @$item;
-            my $saving = "$backup/$record->{target}";
+            my $saving = $record->{saving} // "$backup/$record->{target}";
+            die "备份路径异常。\n" if -l $saving;
             die "找不到原文件备份：$record->{target}\n" unless -f $saving && !-l $saving;
             my $original = read_bytes($saving);
             die "原文件备份校验失败：$record->{target}\n"
@@ -203,14 +207,44 @@ sub restore {
     print "回退完成，恢复并校验了 ", scalar(@staged), " 个原文件。\n";
 }
 
+
+sub adaptive {
+    my ($rec,$path,$hash)=@_;
+    my $root="$game_data/.bd2-managed-originals";
+    my $known='b709bfe595baa1423ddf15e06b93100744e10ccf901e77bf01e34ce6307b7837';
+    my $expected='aec1b2ff25aebf18b2a0bc90b5b468bb9dccb51bf31ab883941e34ec616c4a0f';
+    die "备份目录异常。\n" if -l $root;
+    my $orig=$hash;
+    my $source=$path;
+    if (-d $root) {
+        opendir my $dh,$root or die "无法打开备份目录。\n";
+        my @matches=grep { /\A[0-9a-f]{64}-$hash\.dll\z/ } readdir $dh;
+        die "存在多个备份。\n" if @matches>1;
+        if (@matches) {
+            $orig=substr($matches[0],0,64);
+            $source="$root/$matches[0]";
+            die "原件校验失败。\n" unless !-l $source && -f $source && file_hash($source) eq $orig;
+        }
+    }
+    my $patched=sha256_hex(managed(read_bytes($source)));
+    die "生成结果异常。\n" if ($orig eq $known && $patched ne $expected) ||
+        ($source ne $path && $patched ne $hash);
+    $rec->{original_sha256}=$orig;
+    $rec->{patched_sha256}=$patched;
+    $rec->{dynamic}=1;
+    $rec->{saving}="$root/$orig-$patched.dll";
+    print $orig eq $known ? "识别到 2.41.12 程序集。\n" : "结构匹配，但此构建未经实机验证。原件 SHA-256 $orig\n";
+}
+
 my $ok = eval {
     my $manifest = decode_json(read_bytes("$RealBin/patches.json"));
     my $action = $restore_mode ? "回退补丁" : "安装补丁";
-    print "Brown Dust II $manifest->{version} CrossOver $action\n\n";
+    print "Brown Dust II 多版本 CrossOver $action\n\n";
     $game_data //= choose_game();
     print "目标：", display_path($game_data), "\n\n";
     my (@pending, $mismatch);
     for my $record (@{$manifest->{modules}}) {
+        next if $startup_only && $record->{target} ne 'Managed/Assembly-CSharp.dll';
         my $path = "$game_data/$record->{target}";
         my $status;
         if (!-f $path || -l $path) {
@@ -218,6 +252,10 @@ my $ok = eval {
             $mismatch = 1;
         } else {
             my $hash = file_hash($path);
+            if ($record->{target} eq 'Managed/Assembly-CSharp.dll' &&
+                $hash ne $record->{original_sha256} && $hash ne $record->{patched_sha256}) {
+                adaptive($record,$path,$hash);
+            }
             if ($hash eq $record->{patched_sha256}) {
                 $status = $restore_mode ? '已打补丁，可回退' : '已打补丁';
                 push @pending, [$record, $path] if $restore_mode;
@@ -233,7 +271,7 @@ my $ok = eval {
     }
     die "\n版本校验未通过，没有修改任何游戏文件。\n" if $mismatch;
     if (!@pending) {
-        print $restore_mode ? "\n四个文件均为原版，无需回退。\n" : "\n这四个补丁都已安装。\n";
+        print $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装。\n";
     } elsif ($check_only) {
         print "\n检查完成，未修改游戏文件。\n";
     } else {
