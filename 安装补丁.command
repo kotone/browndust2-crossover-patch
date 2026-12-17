@@ -110,8 +110,7 @@ sub build_image {
 }
 
 sub install {
-    my ($data_dir, $pending) = @_;
-    my $backup = "$data_dir/.bd2-2.40.16-patch-originals";
+    my ($backup, $pending) = @_;
     my (@staged, @installed);
     my $ok = eval {
         for my $item (@$pending) {
@@ -165,8 +164,7 @@ sub install {
 }
 
 sub restore {
-    my ($data_dir, $pending) = @_;
-    my $backup = "$data_dir/.bd2-2.40.16-patch-originals";
+    my ($backup, $pending) = @_;
     my @staged;
     my $ok = eval {
         # Verify every saved original and stage its contents before changing
@@ -214,6 +212,13 @@ sub adaptive {
     my $known='b709bfe595baa1423ddf15e06b93100744e10ccf901e77bf01e34ce6307b7837';
     my $expected='aec1b2ff25aebf18b2a0bc90b5b468bb9dccb51bf31ab883941e34ec616c4a0f';
     die "备份目录异常。\n" if -l $root;
+    if ($hash eq $known || $hash eq $expected) {
+        $rec->{original_sha256}=$known;
+        $rec->{patched_sha256}=$expected;
+        $rec->{dynamic}=1;
+        print "识别到 2.41.12 程序集。\n";
+        return '2.41.12';
+    }
     my $orig=$hash;
     my $source=$path;
     if (-d $root) {
@@ -227,17 +232,20 @@ sub adaptive {
         }
     }
     my $patched=sha256_hex(managed(read_bytes($source)));
-    die "生成结果异常。\n" if ($orig eq $known && $patched ne $expected) ||
+    die "生成结果异常。\n" if $orig eq $known ||
         ($source ne $path && $patched ne $hash);
     $rec->{original_sha256}=$orig;
     $rec->{patched_sha256}=$patched;
     $rec->{dynamic}=1;
     $rec->{saving}="$root/$orig-$patched.dll";
-    print $orig eq $known ? "识别到 2.41.12 程序集。\n" : "结构匹配，但此构建未经实机验证。原件 SHA-256 $orig\n";
+    print "结构匹配，但此构建未经实机验证。原件 SHA-256 $orig\n";
+    return undef;
 }
 
 my $ok = eval {
     my $manifest = decode_json(read_bytes("$RealBin/patches.json"));
+    my $version=$manifest->{version};
+    die "清单版本无效。\n" unless $version =~ /\A[0-9]+\.[0-9]+\.[0-9]+\z/;
     my $action = $restore_mode ? "回退补丁" : "安装补丁";
     print "Brown Dust II 多版本 CrossOver $action\n\n";
     $game_data //= choose_game();
@@ -254,10 +262,10 @@ my $ok = eval {
             my $hash = file_hash($path);
             if ($record->{target} eq 'Managed/Assembly-CSharp.dll' &&
                 $hash ne $record->{original_sha256} && $hash ne $record->{patched_sha256}) {
-                adaptive($record,$path,$hash);
+                $version=adaptive($record,$path,$hash) // $version;
             }
             if ($hash eq $record->{patched_sha256}) {
-                $status = $restore_mode ? '已打补丁，可回退' : '已打补丁';
+                $status = $restore_mode ? '已打补丁，待校验备份' : '已打补丁';
                 push @pending, [$record, $path] if $restore_mode;
             } elsif ($hash eq $record->{original_sha256}) {
                 $status = '原版匹配';
@@ -270,6 +278,27 @@ my $ok = eval {
         print "$status  $record->{target}\n";
     }
     die "\n版本校验未通过，没有修改任何游戏文件。\n" if $mismatch;
+    my $backup="$game_data/.bd2-$version-patch-originals";
+    die "备份目录异常。\n" if -l $backup;
+    # The original multi-version release split 2.41.12 backups across two locations.
+    for my $item (@pending) {
+        my ($rec)=@$item;
+        my $target=$rec->{target};
+        my $saved=$rec->{saving} // "$backup/$target";
+        if ($restore_mode) {
+            if ($version eq '2.41.12' && !-e $saved && !-l $saved) {
+                my $legacy=$rec->{dynamic} ? "$game_data/.bd2-managed-originals"
+                                         : "$game_data/.bd2-2.40.16-patch-originals";
+                die "备份目录异常。\n" if -l $legacy;
+                $saved=$rec->{dynamic}
+                    ? "$legacy/$rec->{original_sha256}-$rec->{patched_sha256}.dll"
+                    : "$legacy/$target";
+            }
+            die "备份缺失或校验失败：$target\n"
+                unless -f $saved && !-l $saved && file_hash($saved) eq $rec->{original_sha256};
+            $rec->{saving}=$saved;
+        }
+    }
     if (!@pending) {
         print $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装。\n";
     } elsif ($check_only) {
@@ -279,9 +308,9 @@ my $ok = eval {
         my $answer = response("确认游戏已退出并${action}？输入 Y 后按回车，其他输入取消：");
         if ($answer =~ /^y$/i) {
             if ($restore_mode) {
-                restore($game_data, \@pending);
+                restore($backup, \@pending);
             } else {
-                install($game_data, \@pending);
+                install($backup, \@pending);
                 print "接下来在 CrossOver 将该容器的图形选为 DXMT，再正常启动游戏。\n";
             }
         } else {
