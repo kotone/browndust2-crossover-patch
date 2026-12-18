@@ -231,7 +231,14 @@ sub adaptive {
             die "原件校验失败。\n" unless !-l $source && -f $source && file_hash($source) eq $orig;
         }
     }
-    my $patched=sha256_hex(managed(read_bytes($source)));
+    my $input=read_bytes($source);
+    my $image=eval { managed($input) };
+    if ($@) {
+        # Only an unsupported input is optional. Never ignore a broken backup.
+        die $@ if $source ne $path;
+        return undef;
+    }
+    my $patched=sha256_hex($image);
     die "生成结果异常。\n" if $orig eq $known ||
         ($source ne $path && $patched ne $hash);
     $rec->{original_sha256}=$orig;
@@ -242,77 +249,109 @@ sub adaptive {
     return undef;
 }
 
+sub check_path {
+    my ($path)=@_;
+    my $dir=dirname($path);
+    while ($dir ne $game_data) {
+        die "目录路径异常。\n" if -l $dir || dirname($dir) eq $dir;
+        $dir=dirname($dir);
+    }
+    die "文件路径异常：".display_path($path)."\n" if -l $path || (-e $path && !-f $path);
+}
+
+sub prepare_backup {
+    my ($rec,$backup)=@_;
+    my $target=$rec->{target};
+    my $saved=$rec->{saving} // "$backup/$target";
+    check_path($saved);
+    if ($restore_mode && !-e $saved) {
+        # Original v2.41.12 split backups. Login files may survive a game update.
+        my @fallback;
+        if ($rec->{dynamic}) {
+            push @fallback, "$game_data/.bd2-managed-originals/$rec->{original_sha256}-$rec->{patched_sha256}.dll";
+        } elsif ($target ne 'Managed/Assembly-CSharp.dll') {
+            @fallback=map { "$game_data/.bd2-$_-patch-originals/$target" } qw(2.40.16 2.41.12);
+        }
+        for my $candidate (@fallback) {
+            check_path($candidate);
+            next unless -e $candidate;
+            $saved=$candidate;
+            last;
+        }
+    }
+    if ($restore_mode || -e $saved) {
+        die "备份缺失或校验失败：$target\n"
+            unless -f $saved && file_hash($saved) eq $rec->{original_sha256};
+    }
+    $rec->{saving}=$saved;
+}
+
+my $skipped=0;
 my $ok = eval {
-    my $manifest = decode_json(read_bytes("$RealBin/patches.json"));
+    my $manifest=decode_json(read_bytes("$RealBin/patches.json"));
     my $version=$manifest->{version};
     die "清单版本无效。\n" unless $version =~ /\A[0-9]+\.[0-9]+\.[0-9]+\z/;
-    my $action = $restore_mode ? "回退补丁" : "安装补丁";
-    print "Brown Dust II 多版本 CrossOver $action\n\n";
+    my $action=$restore_mode ? '回退补丁' : '安装补丁';
+    print "Brown Dust II CrossOver $action\n\n";
     $game_data //= choose_game();
+    $game_data=File::Spec->canonpath(File::Spec->rel2abs($game_data));
+    die "请选择游戏的 BrownDust II_Data 目录。\n"
+        unless -d "$game_data/Managed" && !-l $game_data;
     print "目标：", display_path($game_data), "\n\n";
-    my (@pending, $mismatch);
-    for my $record (@{$manifest->{modules}}) {
-        next if $startup_only && $record->{target} ne 'Managed/Assembly-CSharp.dll';
-        my $path = "$game_data/$record->{target}";
-        my $status;
-        if (!-f $path || -l $path) {
-            $status = '找不到常规文件';
-            $mismatch = 1;
-        } else {
-            my $hash = file_hash($path);
-            if ($record->{target} eq 'Managed/Assembly-CSharp.dll' &&
-                $hash ne $record->{original_sha256} && $hash ne $record->{patched_sha256}) {
-                $version=adaptive($record,$path,$hash) // $version;
-            }
-            if ($hash eq $record->{patched_sha256}) {
-                $status = $restore_mode ? '已打补丁，待校验备份' : '已打补丁';
-                push @pending, [$record, $path] if $restore_mode;
-            } elsif ($hash eq $record->{original_sha256}) {
-                $status = '原版匹配';
-                push @pending, [$record, $path] unless $restore_mode;
-            } else {
-                $status = '版本不匹配';
-                $mismatch = 1;
-            }
-        }
-        print "$status  $record->{target}\n";
-    }
-    die "\n版本校验未通过，没有修改任何游戏文件。\n" if $mismatch;
-    my $backup="$game_data/.bd2-$version-patch-originals";
-    die "备份目录异常。\n" if -l $backup;
-    # The original multi-version release split 2.41.12 backups across two locations.
-    for my $item (@pending) {
-        my ($rec)=@$item;
+    my @pending;
+    my $assembly='Managed/Assembly-CSharp.dll';
+    my %seen;
+    for my $rec (@{$manifest->{modules}}) {
         my $target=$rec->{target};
-        my $saved=$rec->{saving} // "$backup/$target";
-        if ($restore_mode) {
-            if ($version eq '2.41.12' && !-e $saved && !-l $saved) {
-                my $legacy=$rec->{dynamic} ? "$game_data/.bd2-managed-originals"
-                                         : "$game_data/.bd2-2.40.16-patch-originals";
-                die "备份目录异常。\n" if -l $legacy;
-                $saved=$rec->{dynamic}
-                    ? "$legacy/$rec->{original_sha256}-$rec->{patched_sha256}.dll"
-                    : "$legacy/$target";
-            }
-            die "备份缺失或校验失败：$target\n"
-                unless -f $saved && !-l $saved && file_hash($saved) eq $rec->{original_sha256};
-            $rec->{saving}=$saved;
+        die "清单路径无效或重复。\n" unless $target =~ m{\A(?:Managed|Plugins)/(?:[\w .-]+/)*[\w .-]+\z}
+            && $target !~ m{(?:^|/)\.\.?(?:/|$)} && !$seen{$target}++;
+        my $startup=$target eq $assembly;
+        next if $startup_only && !$startup;
+        my $path="$game_data/$target";
+        check_path($path);
+        my $label=($startup ? '启动与缓存' : '登录窗口').' · '.basename($target);
+        if (!-f $path) {
+            print "跳过（缺少文件）  $label\n";
+            ++$skipped;
+            next;
         }
+        my $hash=file_hash($path);
+        if ($startup && $hash ne $rec->{original_sha256} && $hash ne $rec->{patched_sha256}) {
+            $version=adaptive($rec,$path,$hash) // $version;
+        }
+        my $patched=$hash eq $rec->{patched_sha256};
+        if (!$patched && $hash ne $rec->{original_sha256}) {
+            print "跳过（不兼容）  $label\n";
+            ++$skipped;
+        } elsif ($restore_mode ? $patched : !$patched) {
+            print ($restore_mode ? "待回退  $label\n" : "待安装  $label\n");
+            push @pending,[$rec,$path];
+        } else {
+            print ($patched ? "已安装  $label\n" : "已是原版  $label\n");
+        }
+    }
+    die "清单缺少游戏程序集。\n" unless $seen{$assembly};
+    my $backup="$game_data/.bd2-$version-patch-originals";
+    prepare_backup($_->[0],$backup) for @pending;
+    if ($skipped) {
+        print "\n已跳过 $skipped 个文件，相关功能可能仍有问题。请检查游戏文件和补丁更新。\n";
     }
     if (!@pending) {
-        print $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装。\n";
+        print $skipped ? "\n没有可处理的文件，未修改游戏文件。\n"
+            : $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装，无需重复安装。\n";
     } elsif ($check_only) {
         print "\n检查完成，未修改游戏文件。\n";
     } else {
-        print "\n请先退出游戏，并在 CrossOver 结束对应容器里的游戏进程。\n";
-        my $answer = response("确认游戏已退出并${action}？输入 Y 后按回车，其他输入取消：");
+        print "\n本次只处理上面标为待",($restore_mode ? '回退' : '安装'),"的 ",scalar(@pending)," 个文件。\n";
+        print "请先退出游戏和启动器，并在 CrossOver 结束对应容器里的应用。\n";
+        my $answer=response("确认已退出并$action？输入 Y 后按回车，其他输入取消：");
         if ($answer =~ /^y$/i) {
             if ($restore_mode) {
                 restore($backup, \@pending);
             } else {
                 install($backup, \@pending);
-                print "接下来在 CrossOver 将该容器的图形选为 DXMT，再正常启动游戏。\n";
             }
+            print "仍有 $skipped 个文件未处理，请查看上面的跳过原因。\n" if $skipped;
         } else {
             print "已取消${action}，未修改游戏文件。\n";
         }
@@ -324,4 +363,4 @@ if ($interactive) {
     print "\n按回车关闭此窗口。";
     scalar <STDIN>;
 }
-exit($ok ? 0 : 1);
+exit($ok ? ($skipped ? 2 : 0) : 1);
