@@ -20,6 +20,7 @@ binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 $| = 1;
 require "$RealBin/Managed.pl";
+require "$RealBin/UpdateCheck.pl";
 my $startup_only;
 my ($game_data, $check_only, $restore_mode);
 GetOptions('startup-only' => \$startup_only, 'game-data=s' => \$game_data, 'check' => \$check_only, 'restore' => \$restore_mode) or exit 1;
@@ -110,7 +111,7 @@ sub build_image {
 }
 
 sub install {
-    my ($backup, $pending) = @_;
+    my ($backup, $pending, $guard) = @_;
     my (@staged, @installed);
     my $ok = eval {
         for my $item (@$pending) {
@@ -134,6 +135,7 @@ sub install {
             close $fh or die "无法关闭补丁文件: $!\n";
             chmod((stat $path)[2] & 07777, $temp) or die "无法保存文件权限: $!\n";
         }
+        $guard->();
         for my $item (@staged) {
             my ($record, $path, $temp) = @$item;
             die "游戏文件在安装前发生变化。\n" unless file_hash($path) eq $record->{original_sha256};
@@ -164,7 +166,7 @@ sub install {
 }
 
 sub restore {
-    my ($backup, $pending) = @_;
+    my ($backup, $pending, $guard) = @_;
     my @staged;
     my $ok = eval {
         # Verify every saved original and stage its contents before changing
@@ -189,6 +191,7 @@ sub restore {
             die "游戏文件在回退前发生变化：$record->{target}\n"
                 unless file_hash($path) eq $record->{patched_sha256};
         }
+        $guard->();
         for my $item (@staged) {
             my ($record, $path, $temp) = @$item;
             die "游戏文件在回退时发生变化：$record->{target}\n"
@@ -245,7 +248,13 @@ sub adaptive {
     $rec->{patched_sha256}=$patched;
     $rec->{dynamic}=1;
     $rec->{saving}="$root/$orig-$patched.dll";
-    print "结构匹配，但此构建未经实机验证。原件 SHA-256 $orig\n";
+    if ($orig eq 'a7041e00131cbb213ead8193d9fddff15a5b79e7b2bccb4c16588fc9e481c9ba') {
+        die "2.41.13 补丁结果异常。\n"
+            unless $patched eq 'd9edde8ef5a8a6ae375f155146d08cd7cfb95b641540be5807e0124bdca15ec5';
+        print "识别到 2.41.13 程序集。\n";
+    } else {
+        print "结构匹配，但此构建未经实机验证。原件 SHA-256 $orig\n";
+    }
     return undef;
 }
 
@@ -287,6 +296,7 @@ sub prepare_backup {
 }
 
 my $skipped=0;
+my $watch_result;
 my $ok = eval {
     my $manifest=decode_json(read_bytes("$RealBin/patches.json"));
     my $version=$manifest->{version};
@@ -298,7 +308,21 @@ my $ok = eval {
     die "请选择游戏的 BrownDust II_Data 目录。\n"
         unless -d "$game_data/Managed" && !-l $game_data;
     print "目标：", display_path($game_data), "\n\n";
-    my @pending;
+    my $client=client_version($game_data) // '未知';
+    print "本机客户端版本：$client（仅检查本地文件）\n";
+    my $busy=busy_reason($game_data);
+    print "提示：$busy。退出前请先等更新完成。\n" if $busy;
+    if (!$restore_mode) {
+        if (launcher_ahead($game_data)) {
+            print "注意：最近一次启动器运行后，未发现更新的游戏日志。游戏可能尚未完成更新。\n";
+        }
+        print "请先用原启动器完成本次更新，再退出游戏和启动器。先安装补丁再更新可能被覆盖。\n\n";
+    }
+    my @targets=map { "$game_data/$_->{target}" } @{$manifest->{modules}};
+    my $before=update_stamp($game_data,\@targets);
+    my $guard=sub { check_idle($game_data,\@targets,$before) };
+    my (@pending,@patched);
+    my $observe=0;
     my $assembly='Managed/Assembly-CSharp.dll';
     my %seen;
     for my $rec (@{$manifest->{modules}}) {
@@ -320,6 +344,7 @@ my $ok = eval {
             $version=adaptive($rec,$path,$hash) // $version;
         }
         my $patched=$hash eq $rec->{patched_sha256};
+        push @patched,[$rec,$path] if $patched;
         if (!$patched && $hash ne $rec->{original_sha256}) {
             print "跳过（不兼容）  $label\n";
             ++$skipped;
@@ -336,31 +361,46 @@ my $ok = eval {
     if ($skipped) {
         print "\n已跳过 $skipped 个文件，相关功能可能仍有问题。请检查游戏文件和补丁更新。\n";
     }
+    die "检查时客户端文件发生变化，请等更新完成后重新检查。\n"
+        if update_stamp($game_data,\@targets) ne $before;
     if (!@pending) {
+        $observe=@patched && !$busy;
         print $skipped ? "\n没有可处理的文件，未修改游戏文件。\n"
-            : $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装，无需重复安装。\n";
+            : $restore_mode ? "\n所选文件均为原版，无需回退。\n" : "\n所选补丁都已安装（仅限当前文件）。若启动器随后更新游戏，旧问题复发时请重新检查。\n";
     } elsif ($check_only) {
         print "\n检查完成，未修改游戏文件。\n";
     } else {
+        $guard->();
         print "\n本次只处理上面标为待",($restore_mode ? '回退' : '安装'),"的 ",scalar(@pending)," 个文件。\n";
         print "请先退出游戏和启动器，并在 CrossOver 结束对应容器里的应用。\n";
         my $answer=response("确认已退出并$action？输入 Y 后按回车，其他输入取消：");
         if ($answer =~ /^y$/i) {
+            $guard->();
             if ($restore_mode) {
-                restore($backup, \@pending);
+                restore($backup, \@pending, $guard);
             } else {
-                install($backup, \@pending);
+                install($backup, \@pending, $guard);
+                push @patched,@pending;
+                $observe=1;
             }
             print "仍有 $skipped 个文件未处理，请查看上面的跳过原因。\n" if $skipped;
         } else {
             print "已取消${action}，未修改游戏文件。\n";
         }
     }
+    if ($interactive && !$restore_mode && $observe) {
+        my $stamp=@pending ? update_stamp($game_data,\@targets) : $before;
+        for my $item (@patched) {
+            die "检测到客户端文件变化，请等更新完成后重新检查。\n"
+                unless -f $item->[1] && file_hash($item->[1]) eq $item->[0]{patched_sha256};
+        }
+        $watch_result=watch_launch($game_data,\@targets,$stamp,300);
+    }
     1;
 };
 print STDERR $@ unless $ok;
-if ($interactive) {
+if ($interactive && ($watch_result // "") ne "closed") {
     print "\n按回车关闭此窗口。";
     scalar <STDIN>;
 }
-exit($ok ? ($skipped ? 2 : 0) : 1);
+exit($ok ? (($watch_result // "") eq "changed" ? 3 : $skipped ? 2 : 0) : 1);
